@@ -34,6 +34,32 @@ class LeaseLost(Exception):
     pass
 
 
+class ControlAuthBlocked(LeaseLost):
+    """Persistent control authorization failure; suspend short-interval polling."""
+
+
+def _control_refusal_reason(response: httpx.Response) -> str:
+    """Classify a refusal without exposing response bodies or credentials.
+
+    A normal Cloudflare proxy response may include cf-ray even when the API
+    itself denied access, so that header alone cannot identify the rejecting
+    layer. A FastAPI-style JSON detail is evidence of an application denial.
+    All other denials remain explicitly unclassified.
+    """
+    status = response.status_code
+    if status not in {401, 403}:
+        return f"control_http_{status}"
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
+    if content_type == "application/json":
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and "detail" in body:
+            return f"katcha_principal_http_{status}"
+    return f"edge_or_unclassified_http_{status}"
+
+
 class Journal:
     def __init__(self, directory: Path, channel: str, job_id: str):
         self.directory = directory / str(uuid.UUID(channel)) / str(uuid.UUID(job_id))
@@ -145,20 +171,37 @@ class Worker:
                     method, self.api_url + path, json=payload, headers=self.headers
                 )
                 if response.is_redirect:
-                    raise LeaseLost(
-                        "Control origin redirected; configure API Access service credentials"
-                    )
-                if response.status_code in {401, 403, 404, 409, 410}:
-                    raise LeaseLost(f"Control request refused ({response.status_code})")
+                    raise ControlAuthBlocked("edge_or_unclassified_redirect")
+                if response.status_code in {401, 403}:
+                    raise ControlAuthBlocked(_control_refusal_reason(response))
+                if response.status_code in {404, 409, 410}:
+                    raise LeaseLost(_control_refusal_reason(response))
                 if response.status_code >= 500:
                     response.raise_for_status()
                 response.raise_for_status()
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError:
+                    raise LeaseLost("control_non_json_response") from None
             except (httpx.TransportError, httpx.HTTPStatusError):
                 if attempt == 2:
                     raise
                 time.sleep(attempt + 1)
         raise RuntimeError("Unreachable retry state")
+
+    def check_authentication(self) -> None:
+        """Read-only edge and narrowly scoped principal proof; no claims or uploads."""
+        health = self.request("GET", "/v1/health/live")
+        if (
+            not isinstance(health, dict)
+            or health.get("status") != "ok"
+            or health.get("service") != "katcha"
+        ):
+            raise LeaseLost("control_health_unexpected_response")
+        for channel in self.channels:
+            jobs = self.request("GET", self.root(channel) + "?status=queued&limit=1")
+            if not isinstance(jobs, list):
+                raise LeaseLost("worker_principal_unexpected_response")
 
     @staticmethod
     def root(channel):
@@ -268,8 +311,15 @@ class Worker:
                 )
         try:
             lease = self.request("POST", path + "/claim", {"claim_id": state["claim_id"]})
-        except LeaseLost:
-            if not recovering:
+        except ControlAuthBlocked:
+            # Global control auth failure is never a recoverable lease conflict.
+            # Do not issue a second mutation when Access or Katcha denied us.
+            raise
+        except LeaseLost as exc:
+            # Only the authenticated claim conflict permits an upload-only
+            # recovery attempt. Missing jobs, proxy responses and malformed
+            # control replies must stop without another mutation.
+            if not recovering or str(exc) != "control_http_409":
                 raise
             lease = self.request(
                 "POST",
@@ -619,6 +669,10 @@ class Worker:
                 seen.add(job_id)
                 try:
                     self.run_job(journal)
+                except ControlAuthBlocked:
+                    # A revoked/denied control principal blocks the whole worker.
+                    # Do not retry other jobs against the same origin every five seconds.
+                    raise
                 except LeaseLost as exc:
                     log.warning("Acquisition requires reconciliation job=%s reason=%s", job_id, exc)
                     continue
@@ -636,6 +690,8 @@ class Worker:
                     continue
                 try:
                     self.run_job(Journal(self.state_dir, channel, job["id"]))
+                except ControlAuthBlocked:
+                    raise
                 except LeaseLost as exc:
                     log.warning("Acquisition claim unavailable job=%s reason=%s", job["id"], exc)
                     continue
@@ -651,9 +707,58 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def run_worker_polls(worker: Worker, *, once: bool = False, sleep=time.sleep) -> int:
+    """Back off permanent control auth refusals without losing durable journals.
+
+    The first denial pauses 30s; repeated denials cap at 5m. Avoid repeating
+    an identical sensitive incident on every probe, but log a changed reason
+    and successful recovery. Transient failures retain the prior polling rate.
+    """
+    auth_retry_seconds = 30
+    auth_block_reason = None
+    while True:
+        retry_seconds = 5
+        try:
+            worker.once()
+        except ControlAuthBlocked as exc:
+            reason = str(exc)
+            if reason != auth_block_reason:
+                log.error(
+                    "Worker authentication blocked reason=%s retry_seconds=%d",
+                    reason,
+                    auth_retry_seconds,
+                )
+            auth_block_reason = reason
+            retry_seconds = auth_retry_seconds
+            auth_retry_seconds = min(300, auth_retry_seconds * 2)
+            if once:
+                return 2
+        except LeaseLost as exc:
+            log.error("Worker pass blocked reason=%s", exc)
+            auth_retry_seconds = 30
+            auth_block_reason = None
+        except Exception as exc:
+            # Upstream exceptions may contain signed URLs; never log messages.
+            log.error("Worker pass interrupted type=%s", type(exc).__name__)
+            auth_retry_seconds = 30
+            auth_block_reason = None
+        else:
+            if auth_block_reason is not None:
+                log.info("Worker authentication recovered")
+            auth_retry_seconds = 30
+            auth_block_reason = None
+        if once:
+            return 0
+        sleep(retry_seconds)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Channel-scoped Katcha acquisition worker")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument(
+        "--check-auth", action="store_true",
+        help="Check live API edge and channel-scoped authorization without claiming work",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     # httpx request logs include signed source/storage URLs. Keep them private.
@@ -688,18 +793,28 @@ def main():
             else None
         ),
     )
+    if args.check_auth:
+        try:
+            worker.check_authentication()
+        except LeaseLost as exc:
+            log.error("Acquisition authentication check failed reason=%s", exc)
+            return 1
+        except httpx.HTTPStatusError as exc:
+            # Status only. Never print the URL, request, response body or headers.
+            log.error(
+                "Acquisition authentication check failed reason=control_http_%d",
+                exc.response.status_code,
+            )
+            return 1
+        except httpx.HTTPError:
+            log.error("Acquisition authentication check failed reason=control_transport_error")
+            return 1
+        log.info("Acquisition authentication check passed channels=%d", len(worker.channels))
+        return 0
     lock = (worker.state_dir / "worker.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    while True:
-        try:
-            worker.once()
-        except Exception as exc:
-            # No exception message: upstream exceptions can contain bearer/signed URLs.
-            log.error("Worker pass interrupted type=%s", type(exc).__name__)
-        if args.once:
-            break
-        time.sleep(5)
+    return run_worker_polls(worker, once=args.once)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

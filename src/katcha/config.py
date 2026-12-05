@@ -1,4 +1,6 @@
+import os
 import re
+import stat
 import uuid
 from datetime import datetime
 from functools import lru_cache
@@ -17,9 +19,38 @@ class ControlCredentialSettings(BaseModel):
         pattern=r"^[A-Za-z0-9_.:-]+$",
     )
     token: SecretStr
+    token_file: Path | None = None
     not_before: datetime | None = None
     expires_at: datetime | None = None
     disabled: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def load_private_token(cls, value):
+        if not isinstance(value, dict) or value.get("token_file") is None:
+            return value
+        if "token" in value:
+            raise ValueError("control credential requires exactly one of token or token_file")
+        # Resolve once at process startup. Never insert a raw file secret into
+        # Pydantic's validation input, including on errors in sibling fields.
+        try:
+            path = Path(value["token_file"])
+            if not path.is_absolute():
+                raise ValueError("absolute path required")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                    raise ValueError("private regular file required")
+                data = stream.read(4097)
+            if len(data) > 4096:
+                raise ValueError("credential too large")
+            token = data.decode("utf-8").strip()
+            if len(token) < 16 or any(char.isspace() for char in token):
+                raise ValueError("invalid credential")
+        except (OSError, ValueError, TypeError):
+            raise ValueError("control credential token_file is unavailable or unsafe") from None
+        return {**value, "token": SecretStr(token)}
 
     @field_validator("token", mode="before")
     @classmethod
@@ -434,6 +465,28 @@ class Settings(BaseSettings):
     elevenlabs_usd_per_1000_credits: float = Field(default=0.0, ge=0)
     ai_enabled: bool = False
     semantic_matching_dispatch_enabled: bool = False
+    # Optional Jockey inspection; canonical media, rights and receipts remain Katcha-owned.
+    twelvelabs_jockey_api_token: SecretStr | None = None
+    twelvelabs_jockey_dispatch_enabled: bool = False
+    # Durable ceiling on outbound asset-create, item-create and search attempts per project.
+    twelvelabs_jockey_max_operations_per_project: int = Field(default=0, ge=0, le=1000)
+    # Canonical channel UUID -> dedicated provider knowledge store.
+    twelvelabs_jockey_knowledge_stores: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("twelvelabs_jockey_knowledge_stores")
+    @classmethod
+    def validate_jockey_stores(cls, value: dict[str, str]) -> dict[str, str]:
+        normalized: dict[str, str] = {}
+        for channel, store in value.items():
+            channel_id = str(uuid.UUID(channel))
+            if channel != channel_id:
+                raise ValueError("Jockey knowledge-store keys must be canonical channel UUIDs")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", store):
+                raise ValueError("Invalid Jockey knowledge-store ID")
+            normalized[channel_id] = store
+        if len(set(normalized.values())) != len(normalized):
+            raise ValueError("Each channel requires a distinct Jockey knowledge store")
+        return normalized
     ai_execution_mode: Literal["auto", "fixture", "live"] = "auto"
     ai_live_routing_mode: Literal["free_first", "balanced", "quality", "economy"] = (
         "free_first"

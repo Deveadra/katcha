@@ -1189,7 +1189,10 @@ def remediate(db: sqlite3.Connection, now: float) -> None:
             db.execute("UPDATE incidents SET bot='operator_decision' WHERE id=?", (row["id"],))
             if not row["attempts"]:
                 event(
-                    db, row["id"], now, row["label"] + ": diagnostics collected; " + row["action"]
+                    db,
+                    row["id"],
+                    now,
+                    f"{row['label']}: operator review required. {row['action']}",
                 )
             continue
         if row["attempts"]:
