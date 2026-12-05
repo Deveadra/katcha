@@ -688,6 +688,46 @@ def test_private_temporal_evidence_rejects_invalid_workflow_id(ledger):
     ).fetchone()[0] == 0
 
 
+def test_evidence_inspector_matches_numbered_event_by_observation_window(ledger):
+    import runpy
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts/inspect-operations-temporal-evidence.py"
+    inspect_event = runpy.run_path(str(script))["inspect_event"]
+    ledger.execute(
+        "INSERT INTO incidents (id,key,label,status,detail,action,opened,updated) "
+        "VALUES (7,'temporal','Background workflows','warning','','',?,?)",
+        (NOW, NOW),
+    )
+    ledger.execute(
+        "INSERT INTO events (id,incident,at,message) VALUES (1049,7,?,'private text')",
+        (NOW,),
+    )
+    for wid, seen_at in (("matching", NOW), ("later", NOW + 60)):
+        ops.record_temporal_execution(
+            ledger, {"execution": {"workflowId": wid, "runId": "private-run"}},
+            "RATE_LIMIT", seen_at,
+        )
+
+    result = inspect_event(ledger, 1049, 20, include_private_ids=False)
+    assert result["status"] == "CANDIDATES_FOUND"
+    assert result["event_id"] == 1049
+    assert result["incident_id"] == 7
+    assert result["match_basis"] == "observation_range_overlap"
+    assert len(result["records"]) == 1
+    assert result["records"][0]["cause_code"] == "RATE_LIMIT"
+    assert "private" not in json.dumps(result)
+    assert inspect_event(ledger, 7, 20, include_private_ids=False)["status"] == "EVENT_NOT_FOUND"
+
+    ledger.execute("DELETE FROM temporal_execution_evidence")
+    result = inspect_event(ledger, 1049, 20, include_private_ids=False)
+    assert result["status"] == "NO_RETAINED_CANDIDATES"
+    ledger.execute("DROP TABLE temporal_execution_evidence")
+    result = inspect_event(ledger, 1049, 20, include_private_ids=False)
+    assert result["status"] == "RECEIPT_TABLE_UNAVAILABLE"
+    assert "event_at" in result
+
+
 def test_temporal_monitor_captures_all_failed_ids_and_samples_three_histories(monkeypatch):
     samples = []
     rows = [
