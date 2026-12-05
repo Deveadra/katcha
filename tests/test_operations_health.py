@@ -728,6 +728,27 @@ def test_evidence_inspector_matches_numbered_event_by_observation_window(ledger)
     assert "event_at" in result
 
 
+def test_temporal_escalation_requests_review_without_claiming_diagnostics(ledger, monkeypatch):
+    def unexpected_command(*args, **kwargs):
+        pytest.fail("Workflow escalation should not run remediation commands")
+
+    monkeypatch.setattr(ops, "command", unexpected_command)
+    signal = ops.Signal(
+        "temporal", "Background workflows", "warning",
+        "Two failed executions.", "Inspect Temporal history.",
+    )
+    ops.reconcile(ledger, [signal], NOW)
+    ops.remediate(ledger, NOW)
+    ops.remediate(ledger, NOW + 60)
+
+    assert ledger.execute("SELECT bot FROM incidents").fetchone()[0] == "operator_decision"
+    messages = [row["message"] for row in ledger.execute("SELECT message FROM events ORDER BY id")]
+    assert messages == [
+        "Background workflows: Two failed executions. Inspect Temporal history.",
+        "Background workflows: operator review required. Inspect Temporal history.",
+    ]
+
+
 def test_temporal_monitor_captures_all_failed_ids_and_samples_three_histories(monkeypatch):
     samples = []
     rows = [
