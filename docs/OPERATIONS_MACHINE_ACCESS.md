@@ -21,6 +21,8 @@ production repair still use the existing operator accounts.
    Service Auth application and confirm that the existing broad API rule does
    not take precedence. Provision the client ID and secret outside Terraform
    state and keep the token expiry in the team credential inventory.
+   If the exact-path application already exists in the Cloudflare dashboard,
+   import it into the Terraform resource before applying a plan.
 3. In Chronos WSL, store the issued credentials in the owner-only `0600` file
    `~/.config/katcha/diagnostics/cloudflare.json`. It contains three string
    fields, `client_id`, `client_secret`, and `katcha_token`. Run
@@ -37,8 +39,11 @@ See [Cloudflare Access service tokens](https://developers.cloudflare.com/cloudfl
 
 1. Use an OCI machine identity dedicated to this reader. Use the existing Bastion
    with session creation restricted to the approved Bastion and primary instance.
-   Grant the OCI CLI only the required Bastion session create, read, and delete
-   permissions plus the minimum supporting instance and networking reads.
+   Grant the OCI CLI Bastion session creation only when the existing Bastion,
+   port-forwarding type, fixed primary IPv4 and port 22 all match, plus the
+   minimum supporting instance and networking reads. OCI does not supply the
+   target conditions on session read/delete in the verified tenancy. Allow
+   the sessions to expire, keeping those broader permissions out of the role.
    Enforce the primary IP and TCP port 22 at the network layer. If the current
    Bastion also reaches unrelated targets and its network access cannot be
    constrained, review a separate diagnostics Bastion before granting access.
@@ -81,10 +86,11 @@ See [Cloudflare Access service tokens](https://developers.cloudflare.com/cloudfl
    `known_hosts`, using the actual OCI Bastion hostname and the alias
    `katcha-diagnostics-primary` for the target. Run
    `bash scripts/katcha-oci-diagnostics.sh 1049`. The client requests a
-   30-minute port-forwarding session and attempts to delete it after the read.
+   30-minute port-forwarding session. Its ephemeral SSH key is removed on exit,
+   and the session expires in OCI.
 5. Confirm a recent event lookup returns the expected status, a malformed
    event is rejected, the account has no interactive shell or forwarding,
-   and the session is deleted in OCI. Old alerts may predate capture of
+   and the session expires in OCI. Old alerts may predate capture of
    per-execution records or the retention window. In that case the inspector
    can return the event timestamp for an operator to trace in Temporal.
 

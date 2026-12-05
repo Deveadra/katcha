@@ -55,7 +55,11 @@ def main() -> int:
         return 2
 
     try:
-        request = Request(URL, headers={**headers, "Accept": "application/json"})
+        request = Request(URL, headers={
+            **headers,
+            "Accept": "application/json",
+            "User-Agent": "KatchaDiagnostics/1.0",
+        })
         with build_opener(NoRedirects()).open(request, timeout=20) as response:
             body = response.read(MAX_REPORT_BYTES + 1)
         if len(body) > MAX_REPORT_BYTES:
