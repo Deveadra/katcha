@@ -56,3 +56,18 @@ variable "operator_session_duration" {
     error_message = "operator_session_duration must be a duration such as 30m or 12h."
   }
 }
+
+variable "operations_diagnostics_service_token_id" {
+  description = "ID of the existing dedicated Cloudflare Access service token, never its client secret."
+  type        = string
+  default     = null
+
+  validation {
+    condition = (
+      var.operations_diagnostics_service_token_id == null
+      ? true
+      : can(regex("^[0-9a-fA-F-]{32,36}$", var.operations_diagnostics_service_token_id))
+    )
+    error_message = "Use the Access service token resource ID."
+  }
+}

@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select
 
@@ -60,6 +60,34 @@ async def check_systems(request: Request) -> dict[str, object]:
 
     require_control_scope(request, "ai:read")
     return await system_check()
+
+
+@router.get("/diagnostics", include_in_schema=False)
+def operations_diagnostics(request: Request, response: Response) -> dict[str, object]:
+    from katcha.api.control_auth import require_control_scope
+    from katcha.services.operations_health import read_health
+
+    require_control_scope(request, "operations:diagnostics:read")
+    response.headers["Cache-Control"] = "no-store"
+    health = read_health()
+    incidents = {
+        row["id"]: row
+        for row in health["incidents"]
+        if row.get("key") == "temporal" and type(row.get("id")) is int
+    }
+    return {
+        "status": health["status"],
+        "checked_at": health["checked_at"],
+        "incidents": [
+            {key: row.get(key) for key in ("id", "status", "opened", "updated", "resolved")}
+            for row in incidents.values()
+        ],
+        "events": [
+            {key: row.get(key) for key in ("id", "incident", "at", "message")}
+            for row in health["history"]
+            if type(row.get("incident")) is int and row["incident"] in incidents
+        ],
+    }
 
 
 WorkState = Literal["attention", "active"]
