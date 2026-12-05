@@ -36,15 +36,10 @@ command -v oci >/dev/null
 command -v timeout >/dev/null
 
 temp=$(mktemp -d /tmp/katcha-diagnostics.XXXXXXXX)
-session=
 oci_args=(--config-file "$base/oci.config" --profile KATCHA_DIAGNOSTICS --auth api_key
           --region "$region" --connection-timeout 10 --read-timeout 30)
 cleanup() {
-  if [[ -n "$session" ]] && ! oci "${oci_args[@]}" bastion session delete \
-    --session-id "$session" --force >/dev/null; then
-    echo 'Bastion session cleanup failed. Check the session in OCI. Its TTL is 30 minutes.' >&2
-  fi
-  rm -f -- "$temp/session_key" "$temp/session_key.pub" "$temp/ssh_config"
+  rm -f -- "$temp/session_key" "$temp/session_key.pub" "$temp/ssh_config" "$temp/ssh-error"
   rmdir -- "$temp"
 }
 trap cleanup EXIT
@@ -52,26 +47,18 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 ssh-keygen -q -t rsa -b 3072 -N '' -f "$temp/session_key"
-candidate=$(oci "${oci_args[@]}" bastion session create-port-forwarding \
-  --bastion-id "$bastion" --display-name katcha-diagnostics \
-  --ssh-public-key-file "$temp/session_key.pub" --target-resource-id "$instance" \
-  --target-port 22 --session-ttl 1800 --query data.id --raw-output)
-if [[ ! "$candidate" =~ ^ocid1\.bastionsession\.[a-zA-Z0-9.-]+$ ]]; then
-  echo 'OCI did not return a valid session ID. Check the Bastion before retrying.' >&2
+primary_ip=$(oci "${oci_args[@]}" compute instance list-vnics --instance-id "$instance" \
+  --query 'data[?"is-primary"==`true`]."private-ip" | [0]' --raw-output)
+if [[ "$primary_ip" != "$target" ]]; then
+  echo 'The approved IPv4 does not match the primary VNIC. No session was created.' >&2
   exit 2
 fi
-session=$candidate
-for ((attempt=0; attempt<20; attempt++)); do
-  state=$(oci "${oci_args[@]}" bastion session get --session-id "$session" \
-    --query 'data."lifecycle-state"' --raw-output)
-  case "$state" in
-    ACTIVE) break ;;
-    CREATING|UPDATING) sleep 3 ;;
-    *) echo 'Bastion session did not become active.' >&2; exit 2 ;;
-  esac
-done
-if [[ "$state" != ACTIVE ]]; then
-  echo 'Bastion session activation timed out.' >&2
+session=$(oci "${oci_args[@]}" bastion session create-port-forwarding \
+  --bastion-id "$bastion" --display-name katcha-diagnostics \
+  --ssh-public-key-file "$temp/session_key.pub" --target-private-ip "$target" \
+  --target-port 22 --session-ttl 1800 --query data.id --raw-output)
+if [[ ! "$session" =~ ^ocid1\.bastionsession\.[a-zA-Z0-9.-]+$ ]]; then
+  echo 'OCI did not return a valid session ID. Check the Bastion before retrying.' >&2
   exit 2
 fi
 
@@ -96,4 +83,23 @@ Host *
   ForwardAgent no
   ConnectTimeout 12
 EOF
-printf '%s\n' "$event" | timeout 45s ssh -T -F "$temp/ssh_config" katcha-diagnostics-primary
+
+# OCI's target-IP and port conditions are available at creation, but not at
+# GetSession/DeleteSession. Wait for SSH readiness without broadening IAM.
+for ((attempt=1; attempt<=6; attempt++)); do
+  if printf '%s\n' "$event" | timeout 15s ssh -T -F "$temp/ssh_config" \
+    katcha-diagnostics-primary 2>"$temp/ssh-error"; then
+    exit 0
+  else
+    status=$?
+  fi
+  if [[ "$status" != 255 || "$attempt" == 6 ]] ||
+    grep -Eq 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED' \
+      "$temp/ssh-error" ||
+    ! grep -Eq 'Connection (closed|refused)|@host\.bastion\.[^ ]+: Permission denied \(publickey\)' \
+      "$temp/ssh-error"; then
+    cat -- "$temp/ssh-error" >&2
+    exit "$status"
+  fi
+  sleep 3
+done
