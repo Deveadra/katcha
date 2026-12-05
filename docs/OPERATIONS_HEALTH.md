@@ -149,7 +149,18 @@ sudo git -C /opt/katcha show origin/main:scripts/inspect-operations-temporal-evi
 # Only for a private operator investigation requiring exact Temporal IDs:
 sudo git -C /opt/katcha show origin/main:scripts/inspect-operations-temporal-evidence.py \
   | sudo python3 - --limit 20 --private-ids
+
+# For a numbered Telegram event, use its event ID, not the incident link ID:
+sudo git -C /opt/katcha show origin/main:scripts/inspect-operations-temporal-evidence.py \
+  | sudo python3 - --event-id 1049
 ```
+
+The event lookup returns the event's UTC timestamp and incident ID. Candidate
+receipts have an observation range that overlaps the event timestamp. Confirm
+the exact workflow and dependency in Temporal history before taking action. If
+the receipt table is absent or no candidates remain, use the timestamp to look
+for failed executions that closed in the preceding hour, if Temporal still
+retains their history.
 
 Telegram notification events with a numbered incident now include an
 `/operations?incident=<id>#operations-health` link. Activate the reviewed
