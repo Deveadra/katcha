@@ -1059,3 +1059,108 @@ def test_health_api_authentication_and_public_heartbeat(monkeypatch):
     public = client.get("/v1/health/operations")
     assert public.status_code == 200
     assert "PRIVATE" not in public.text
+
+
+def test_machine_diagnostics_is_read_only_and_scoped(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import katcha.api.control_auth as auth
+    from katcha.api.main import app
+    from katcha.config import Settings
+
+    diagnostics = "diagnostics-fixture-token-0000001"
+    unrelated = "unrelated-fixture-token-0000001"
+    monkeypatch.setattr(
+        auth,
+        "get_settings",
+        lambda: Settings(
+            _env_file=None,
+            control_principals=[
+                {"name": "diagnostics", "token": diagnostics,
+                 "scopes": ["operations:diagnostics:read"]},
+                {"name": "unrelated", "token": unrelated, "scopes": ["channels:read"]},
+            ],
+        ),
+    )
+    monkeypatch.setattr(
+        view, "read_health",
+        lambda: {
+            "status": "attention", "checked_at": NOW,
+            "incidents": [
+                {"key": "temporal", "id": 307, "status": "warning", "private": "PRIVATE"},
+                {"key": "backup", "id": 310, "status": "critical"},
+            ],
+            "history": [
+                {"id": 1049, "incident": 307, "at": NOW, "message": "Workflow failed"},
+                {"id": 1051, "incident": 310, "at": NOW, "message": "Backup action"},
+            ],
+            "release_review": {"private": "PRIVATE"},
+        },
+    )
+    client = TestClient(app)
+    path = "/v1/operations/diagnostics"
+    headers = {"Authorization": f"Bearer {diagnostics}"}
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers={"Authorization": f"Bearer {unrelated}"}).status_code == 403
+    assert client.get("/v1/operations/health", headers=headers).status_code == 403
+    assert client.get("/v1/channels", headers=headers).status_code == 403
+    assert client.post(path, headers=headers).status_code in {403, 405}
+    report = client.get(path, headers=headers)
+    assert report.status_code == 200
+    assert report.headers["cache-control"] == "no-store"
+    assert [row["id"] for row in report.json()["events"]] == [1049]
+    assert "PRIVATE" not in report.text
+
+
+def test_restricted_ssh_inspector_accepts_one_event_and_refuses_private_ids(monkeypatch, capsys):
+    import io
+    import runpy
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts/inspect-operations-temporal-evidence.py"
+    main = runpy.run_path(str(script))["main"]
+    database = SimpleNamespace(close=lambda: None)
+    monkeypatch.setitem(main.__globals__, "open_ledger", lambda: database)
+    monkeypatch.setitem(
+        main.__globals__, "inspect_event",
+        lambda db, event_id, limit, *, include_private_ids: {
+            "status": "CANDIDATES_FOUND", "event_id": event_id, "private": include_private_ids,
+        },
+    )
+    monkeypatch.setattr("sys.argv", [str(script), "--stdin-event"])
+    monkeypatch.setattr("sys.stdin", io.StringIO("1049\n"))
+    assert main() == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "CANDIDATES_FOUND", "event_id": 1049, "private": False,
+    }
+    monkeypatch.setattr("sys.argv", [str(script), "--stdin-event", "--private-ids"])
+    with pytest.raises(SystemExit):
+        main()
+    monkeypatch.setattr("sys.argv", [str(script), "--stdin-event"])
+    monkeypatch.setattr("sys.stdin", io.StringIO("not an event\n"))
+    with pytest.raises(SystemExit):
+        main()
+
+
+def test_machine_cloudflare_client_rejects_redirects_and_shared_credential_files(tmp_path):
+    import os
+    import runpy
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts/katcha-cloudflare-diagnostics.py"
+    module = runpy.run_path(str(script))
+    redirect = module["NoRedirects"]()
+    assert redirect.redirect_request(None, None, 302, "", {}, "https://example.invalid") is None
+    if os.name != "posix":
+        return
+
+    config = tmp_path / "cloudflare.json"
+    config.write_text(
+        json.dumps({"client_id": "fixture", "client_secret": "fixture", "katcha_token": "fixture"}),
+        encoding="utf-8",
+    )
+    config.chmod(0o600)
+    assert module["credential_headers"](config)["Authorization"] == "Bearer fixture"
+    config.chmod(0o644)
+    with pytest.raises(ValueError):
+        module["credential_headers"](config)

@@ -74,3 +74,26 @@ resource "cloudflare_zero_trust_access_application" "chatgpt_oauth_callback" {
     }]
   }]
 }
+
+resource "cloudflare_zero_trust_access_application" "operations_diagnostics" {
+  count                = var.operations_diagnostics_service_token_id == null ? 0 : 1
+  zone_id              = var.cloudflare_zone_id
+  name                 = "Katcha machine diagnostics"
+  domain               = "${var.katcha_hostname}/v1/operations/diagnostics"
+  type                 = "self_hosted"
+  app_launcher_visible = false
+
+  destinations = [{
+    type = "public"
+    uri  = "${var.katcha_hostname}/v1/operations/diagnostics"
+  }]
+
+  policies = [{
+    name       = "Katcha diagnostics service token"
+    decision   = "non_identity"
+    precedence = 1
+    include = [{
+      service_token = { token_id = var.operations_diagnostics_service_token_id }
+    }]
+  }]
+}

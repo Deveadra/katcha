@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -104,12 +105,24 @@ def inspect_event(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--limit", type=int, default=20)
-    parser.add_argument("--event-id", type=int, help="Look up a numbered Telegram event.")
+    event_input = parser.add_mutually_exclusive_group()
+    event_input.add_argument("--event-id", type=int, help="Look up a numbered Telegram event.")
+    event_input.add_argument(
+        "--stdin-event", action="store_true", help="Read one event ID from a restricted SSH client."
+    )
     parser.add_argument(
         "--private-ids", action="store_true",
         help="Explicitly display raw workflow/run IDs. Never paste this output into public issues.",
     )
     args = parser.parse_args()
+    if args.stdin_event:
+        if args.private_ids or args.limit != 20:
+            parser.error("--stdin-event uses the fixed sanitized output and receipt limit")
+        line = sys.stdin.readline(21)
+        value = line.removesuffix("\n")
+        if not line.endswith("\n") or not value.isascii() or not value.isdecimal():
+            parser.error("Expected a positive event ID followed by a newline")
+        args.event_id = int(value)
     if not 1 <= args.limit <= 100:
         parser.error("--limit must be between 1 and 100")
     if args.event_id is not None and not 1 <= args.event_id <= 2**63 - 1:
